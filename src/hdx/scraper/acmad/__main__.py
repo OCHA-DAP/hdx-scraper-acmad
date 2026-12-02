@@ -6,6 +6,7 @@ script then creates in HDX.
 """
 
 import logging
+import sys
 from os.path import expanduser, join
 
 from hdx.api.configuration import Configuration
@@ -79,6 +80,12 @@ def main(
                         updated_by_script=_UPDATED_BY_SCRIPT,
                         batch=info["batch"],
                     )
+
+            failed = apiretriever.get_failed()
+            if failed:
+                for data_type, years in failed.items():
+                    logger.error(f"{data_type}: No data for years {sorted(years)}")
+                sys.exit(1)
 
 
 if __name__ == "__main__":

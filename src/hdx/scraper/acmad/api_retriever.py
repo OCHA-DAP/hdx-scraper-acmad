@@ -19,17 +19,26 @@ class APIRetriever:
         self._retriever = retriever
         self._base_url = configuration["base_url"]
         self._available_data_types = self.available_data_types()
+        self._unsupported = set()
+        self._failed = {}
+        self._attempts = 3
+        self._retry_wait = 30
 
     def available_data_types(self) -> dict:
         get_datasets_endpoint = self._configuration["get_datasets_endpoint"]
         url = f"{self._base_url}{get_datasets_endpoint}"
         return self._retriever.download_json(url)
 
+    def get_failed(self) -> dict:
+        """Years that could not be downloaded per data type, excluding data types
+        the API reports as unsupported."""
+        return self._failed
+
     def get_available_data_types(self) -> dict:
         return self._available_data_types
 
     async def poll_status(
-        self, data_type: str, url: str, timeout: int = 120, check_interval: int = 5
+        self, data_type: str, url: str, timeout: int = 600, check_interval: int = 5
     ) -> tuple[bool, str]:
         start_time = time.time()
 
@@ -47,17 +56,14 @@ class APIRetriever:
                 return True, json["download_url"]
 
             if current_status == "failed":
-                return False, "failed"
+                return False, f"failed: {json.get('error')}"
 
             await asyncio.sleep(check_interval)
 
-    async def _download_year(
+    async def _try_download(
         self, data_type: str, year: int
-    ) -> tuple[str, int, Path | None]:
-        """
-        Helper method to handle the logic for a single year.
-        This allows us to schedule all years concurrently.
-        """
+    ) -> tuple[Path | None, bool]:
+        """Single download attempt. Returns the file (or None) and whether to retry."""
         try:
             download_endpoint = self._configuration["download_endpoint"].format(
                 data_type, year, year
@@ -72,17 +78,40 @@ class APIRetriever:
 
             if success:
                 # Only poll asynchronously. Download one file at a time.
-                file_data = self._retriever.download_file(download_url)
-                return data_type, year, file_data
-            else:
-                logger.error(
-                    f"{data_type}: Download of data for {year} failed: {download_url}"
-                )
-                return data_type, year, None
-
+                return self._retriever.download_file(download_url), False
+            if "not supported" in download_url:
+                if data_type not in self._unsupported:
+                    logger.warning(
+                        f"{data_type}: Skipping as API reports: {download_url}"
+                    )
+                    self._unsupported.add(data_type)
+                return None, False
+            logger.warning(
+                f"{data_type}: Download of data for {year} failed: {download_url}"
+            )
         except Exception as e:
-            logger.error(f"Exception downloading {year}: {e}")
-            return data_type, year, None
+            logger.warning(f"{data_type}: Exception downloading {year}: {e}")
+        return None, True
+
+    async def _download_year(
+        self, data_type: str, year: int
+    ) -> tuple[str, int, Path | None]:
+        """
+        Helper method to handle the logic for a single year, with retries.
+        This allows us to schedule all years concurrently.
+        """
+        for attempt in range(1, self._attempts + 1):
+            if data_type in self._unsupported:
+                return data_type, year, None
+            file_data, retry = await self._try_download(data_type, year)
+            if file_data is not None or not retry:
+                return data_type, year, file_data
+            if attempt < self._attempts:
+                await asyncio.sleep(self._retry_wait * attempt)
+        logger.error(
+            f"{data_type}: Giving up on {year} after {self._attempts} attempts"
+        )
+        return data_type, year, None
 
     async def download(self) -> dict:
         semaphore = asyncio.Semaphore(5)
@@ -106,8 +135,11 @@ class APIRetriever:
 
         zipped_tifs = {}
 
+        self._failed = {}
         for data_type, year, path in results:
             if path is None:
+                if data_type not in self._unsupported:
+                    self._failed.setdefault(data_type, []).append(year)
                 continue
 
             if data_type not in zipped_tifs:
