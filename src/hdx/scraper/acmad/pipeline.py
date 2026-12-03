@@ -38,7 +38,7 @@ class Pipeline:
         start_year = data_type_info["start_year"]
         end_year = data_type_info["latest_year"]
         end_month = data_type_info["latest_month"]
-        zipped_tifs = self._zipped_tifs[data_type]
+        zipped_tifs = self._zipped_tifs.get(data_type, {})
         if len(zipped_tifs) == 0:
             logger.error(f"{data_type}: No data available!")
             return None
