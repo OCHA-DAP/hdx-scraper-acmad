@@ -1,5 +1,9 @@
 import asyncio
+import threading
+import zipfile
 from unittest.mock import MagicMock
+
+import pytest
 
 from hdx.scraper.acmad.api_retriever import APIRetriever
 
@@ -18,23 +22,31 @@ def make_retriever(configuration, json_responses, download_file=None):
     return api, retriever
 
 
+@pytest.fixture
+def zip_path(tmp_path):
+    path = tmp_path / "good.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("a.tif", "data")
+    return path
+
+
 def poll(url):
     return {"status": "done", "download_url": DOWNLOAD_URL}
 
 
 class TestAPIRetriever:
-    def test_success(self, configuration):
+    def test_success(self, configuration, zip_path):
         def responses(url):
             if "bulk_download_data" in url:
                 return {"status_url": "https://example.org/status/1/"}
             return poll(url)
 
-        api, retriever = make_retriever(configuration, responses, "file.zip")
+        api, retriever = make_retriever(configuration, responses, zip_path)
         result = asyncio.run(api._download_year("spi", 2020))
-        assert result == ("spi", 2020, "file.zip")
+        assert result == ("spi", 2020, zip_path)
         retriever.download_file.assert_called_once_with(DOWNLOAD_URL)
 
-    def test_retry_then_success(self, configuration):
+    def test_retry_then_success(self, configuration, zip_path):
         calls = {"n": 0}
 
         def responses(url):
@@ -45,9 +57,9 @@ class TestAPIRetriever:
                 return {"status_url": "https://example.org/status/1/"}
             return poll(url)
 
-        api, _ = make_retriever(configuration, responses, "file.zip")
+        api, _ = make_retriever(configuration, responses, zip_path)
         result = asyncio.run(api._download_year("spi", 2020))
-        assert result == ("spi", 2020, "file.zip")
+        assert result == ("spi", 2020, zip_path)
         assert calls["n"] == 3
 
     def test_retry_failed_job_then_give_up(self, configuration):
@@ -142,7 +154,7 @@ class TestAPIRetriever:
         assert calls["n"] == api._attempts
         assert api._no_data == set()
 
-    def test_mixed_no_data_and_failed_years(self, configuration, monkeypatch):
+    def test_mixed_no_data_and_failed_years(self, configuration, monkeypatch, zip_path):
         no_data = "No data available for sma between 2012 and 2012"
 
         def responses(url):
@@ -155,7 +167,64 @@ class TestAPIRetriever:
             return poll(url)
 
         monkeypatch.setitem(configuration, "sma", {"name": "sma"})
-        api, _ = make_retriever(configuration, responses, "file.zip")
+        api, _ = make_retriever(configuration, responses, zip_path)
         api._available_data_types = {"sma": {"start_year": 2012, "latest_year": 2014}}
-        assert asyncio.run(api.download()) == {"sma": {2014: "file.zip"}}
+        assert asyncio.run(api.download()) == {"sma": {2014: zip_path}}
         assert api.get_failed() == {"sma": [2013]}
+
+    def test_invalid_download_retried(self, configuration, tmp_path):
+        bad = tmp_path / "bad"
+        bad.write_text('{"job_id": "1", "status": "running"}')
+        empty = tmp_path / "empty.zip"
+        with zipfile.ZipFile(empty, "w"):
+            pass
+        api, retriever = make_retriever(configuration, self._ok, bad)
+        retriever.download_file.side_effect = [bad, empty, bad]
+        result = asyncio.run(api._download_year("spi", 2020))
+        assert result == ("spi", 2020, None)
+        assert retriever.download_file.call_count == 3
+
+    def test_invalid_then_valid_download(self, configuration, tmp_path, zip_path):
+        bad = tmp_path / "bad"
+        bad.write_text("{}")
+        api, retriever = make_retriever(configuration, self._ok, bad)
+        retriever.download_file.side_effect = [bad, zip_path]
+        result = asyncio.run(api._download_year("spi", 2020))
+        assert result == ("spi", 2020, zip_path)
+
+    def test_retriever_calls_serialised(self, configuration, zip_path):
+        active = {"n": 0, "max": 0}
+        guard = threading.Lock()
+
+        def tracked(result):
+            def fn(*args):
+                with guard:
+                    active["n"] += 1
+                    active["max"] = max(active["max"], active["n"])
+                threading.Event().wait(0.01)
+                with guard:
+                    active["n"] -= 1
+                return result(*args) if callable(result) else result
+
+            return fn
+
+        api, retriever = make_retriever(configuration, self._ok, zip_path)
+        retriever.download_json.side_effect = tracked(
+            lambda url: {} if "get_available_datasets" in url else self._ok(url)
+        )
+        retriever.download_file.side_effect = tracked(zip_path)
+
+        async def run():
+            return await asyncio.gather(
+                *(api._download_year("spi", y) for y in range(2001, 2009))
+            )
+
+        results = asyncio.run(run())
+        assert all(r[2] == zip_path for r in results)
+        assert active["max"] == 1
+
+    @staticmethod
+    def _ok(url):
+        if "bulk_download_data" in url:
+            return {"status_url": "https://example.org/status/1/"}
+        return poll(url)

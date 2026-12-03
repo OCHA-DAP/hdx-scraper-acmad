@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import re
+import threading
 import time
+import zipfile
 from asyncio import to_thread
 from pathlib import Path
 from timeit import default_timer as timer
@@ -23,6 +25,8 @@ class APIRetriever:
         self._unsupported = set()
         self._no_data = set()
         self._failed = {}
+        # The downloader keeps one response object, so it is not thread safe
+        self._lock = threading.Lock()
         self._attempts = 3
         self._retry_wait = 30
 
@@ -30,6 +34,18 @@ class APIRetriever:
         get_datasets_endpoint = self._configuration["get_datasets_endpoint"]
         url = f"{self._base_url}{get_datasets_endpoint}"
         return self._retriever.download_json(url)
+
+    def _download_json(self, url: str) -> dict:
+        with self._lock:
+            return self._retriever.download_json(url)
+
+    def _download_file(self, url: str) -> Path:
+        """Download a zip, raising if the result is not a zip with content."""
+        with self._lock:
+            path = self._retriever.download_file(url)
+        if not zipfile.is_zipfile(path) or not zipfile.ZipFile(path).namelist():
+            raise ValueError(f"Downloaded file from {url} is not a non-empty zip")
+        return path
 
     def get_failed(self) -> dict:
         """Years that could not be downloaded per data type, excluding data types
@@ -50,7 +66,7 @@ class APIRetriever:
                 return False, "timed out"
 
             # Await the network call
-            json = await to_thread(self._retriever.download_json, url)
+            json = await to_thread(self._download_json, url)
 
             current_status = json.get("status")
 
@@ -72,7 +88,7 @@ class APIRetriever:
             )
             url = f"{self._base_url}{download_endpoint}"
 
-            json = await to_thread(self._retriever.download_json, url)
+            json = await to_thread(self._download_json, url)
 
             success, download_url = await self.poll_status(
                 data_type, json["status_url"]
@@ -80,7 +96,7 @@ class APIRetriever:
 
             if success:
                 # Only poll asynchronously. Download one file at a time.
-                return self._retriever.download_file(download_url), False
+                return self._download_file(download_url), False
             if "not supported" in download_url:
                 if data_type not in self._unsupported:
                     logger.warning(
