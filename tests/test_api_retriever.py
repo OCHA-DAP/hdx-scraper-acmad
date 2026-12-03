@@ -107,3 +107,55 @@ class TestAPIRetriever:
         zipped = asyncio.run(api.download())
         assert zipped == {"spi": {2020: "2020.zip", 2022: "2022.zip"}}
         assert api.get_failed() == {"spi": [2021]}
+
+    def test_no_data_not_retried_or_failed(self, configuration, monkeypatch):
+        calls = {"n": 0}
+
+        def responses(url):
+            if "bulk_download_data" in url:
+                calls["n"] += 1
+                return {"status_url": "https://example.org/status/1/"}
+            return {
+                "status": "failed",
+                "error": "No data available for sma between 2012 and 2012",
+            }
+
+        monkeypatch.setitem(configuration, "sma", {"name": "sma"})
+        api, _ = make_retriever(configuration, responses)
+        api._available_data_types = {"sma": {"start_year": 2012, "latest_year": 2012}}
+        assert asyncio.run(api.download()) == {}
+        assert calls["n"] == 1
+        assert api.get_failed() == {}
+
+    def test_no_data_message_must_match_year(self, configuration):
+        calls = {"n": 0}
+
+        def responses(url):
+            if "bulk_download_data" in url:
+                calls["n"] += 1
+                return {"status_url": "https://example.org/status/1/"}
+            return {"status": "failed", "error": "No data available yet, processing"}
+
+        api, _ = make_retriever(configuration, responses)
+        result = asyncio.run(api._download_year("sma", 2012))
+        assert result == ("sma", 2012, None)
+        assert calls["n"] == api._attempts
+        assert api._no_data == set()
+
+    def test_mixed_no_data_and_failed_years(self, configuration, monkeypatch):
+        no_data = "No data available for sma between 2012 and 2012"
+
+        def responses(url):
+            if "bulk_download_data" in url:
+                return {"status_url": "https://example.org/status/?" + url[-30:]}
+            if "start_year=2012" in url:
+                return {"status": "failed", "error": no_data}
+            if "start_year=2013" in url:
+                return {"status": "failed", "error": "boom"}
+            return poll(url)
+
+        monkeypatch.setitem(configuration, "sma", {"name": "sma"})
+        api, _ = make_retriever(configuration, responses, "file.zip")
+        api._available_data_types = {"sma": {"start_year": 2012, "latest_year": 2014}}
+        assert asyncio.run(api.download()) == {"sma": {2014: "file.zip"}}
+        assert api.get_failed() == {"sma": [2013]}
