@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 from asyncio import to_thread
 from pathlib import Path
@@ -87,7 +88,10 @@ class APIRetriever:
                     )
                     self._unsupported.add(data_type)
                 return None, False
-            if "No data available" in download_url:
+            if re.search(
+                rf"No data available for \S+ between {year} and {year}\b",
+                download_url,
+            ):
                 logger.warning(f"{data_type}: No data for {year}: {download_url}")
                 self._no_data.add((data_type, year))
                 return None, False
@@ -119,6 +123,8 @@ class APIRetriever:
         return data_type, year, None
 
     async def download(self) -> dict:
+        self._unsupported = set()
+        self._no_data = set()
         semaphore = asyncio.Semaphore(5)
 
         # 2. Define a wrapper that respects the semaphore
@@ -154,6 +160,12 @@ class APIRetriever:
                 zipped_tifs[data_type] = {}
 
             zipped_tifs[data_type][year] = path
+
+        for data_type in {dt for dt, _ in self._no_data}:
+            no_data_years = sorted(y for dt, y in self._no_data if dt == data_type)
+            logger.warning(f"{data_type}: No data for years {no_data_years}")
+            if data_type not in zipped_tifs:
+                logger.error(f"{data_type}: No data for any year, skipping")
         return zipped_tifs
 
     def process(self) -> dict:
