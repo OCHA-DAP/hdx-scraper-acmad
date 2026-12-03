@@ -107,3 +107,22 @@ class TestAPIRetriever:
         zipped = asyncio.run(api.download())
         assert zipped == {"spi": {2020: "2020.zip", 2022: "2022.zip"}}
         assert api.get_failed() == {"spi": [2021]}
+
+    def test_no_data_not_retried_or_failed(self, configuration):
+        calls = {"n": 0}
+
+        def responses(url):
+            if "bulk_download_data" in url:
+                calls["n"] += 1
+                return {"status_url": "https://example.org/status/1/"}
+            return {
+                "status": "failed",
+                "error": "No data available for sma between 2012 and 2012",
+            }
+
+        api, _ = make_retriever(configuration, responses)
+        api._configuration = {"download_endpoint": "bulk_download_data/?{}&{}&{}", "sma": {"name": "x"}}
+        api._available_data_types = {"sma": {"start_year": 2012, "latest_year": 2012}}
+        assert asyncio.run(api.download()) == {}
+        assert calls["n"] == 1
+        assert api.get_failed() == {}
